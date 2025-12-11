@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Education Spending and Outcomes</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<script src="https://d3js.org/d3.v7.min.js"></script>
+<script src="https://unpkg.com/topojson-client@3"></script>
+
+<style>
+  body { font-family: Inter, sans-serif; margin: 12px; text-align: center;}
+  h1 { font-size:32px; margin-bottom:8px; color:#ca5353;}
+  h2 { font-size:14px; margin-top:4px; margin-bottom:10px; font-weight:600; color:#ca5353; }
+  #map, #scatter { max-width:1100px; margin: 12px auto; width:100%; }
+  svg { width:100%; height:600px; display:block; }
+  .country { stroke:#999; stroke-width:0.4; cursor:pointer; }
+  .no-data { fill:#e8e8e8; }
+  .tooltip {
+    position:absolute; pointer-events:none;
+    background:white; border:1px solid #bbb; padding:8px;
+    box-shadow:0 2px 8px rgba(0,0,0,0.15); border-radius:6px;
+    max-width:800px;
+    max-height: 500px;
+  }
+  #scatter svg { height:450px; }
+  .point { stroke:#222; stroke-width:0.4; opacity:0.85; }
+  .axis-label { font-weight:600; font-size:13px; fill:#222; }
+</style>
+</head>
+<body>
+
+<h1>Education Spending and Its Results</h1>
+<h2> Troy Ventura </h2>
+<div>Year: <span id="yearValue">2022</span></div>
+<input type="range" id="yearSlider" min="1970" max="2022" value="2022" />
+
+<div id="map"></div>
+<div id="legend"></div>
+
+<label>Metric:</label>
+<select id="metricSelect">
+  <option value="enroll_primary">Primary Enrollment</option>
+  <option value="enroll_secondary">Secondary Enrollment</option>
+  <option value="enroll_tertiary">Tertiary Enrollment</option>
+  <option value="completion_primary">Primary Completion</option>
+  <option value="completion_lower_secondary">Lower Secondary Completion</option>
+</select>
+
+<div id="scatter"></div>
+
+<script>
+// FILE PATHS AND CONSTANTS 
+const FILE_MAP = "./data/worldmap.json";
+const FILE_COUNTRIES = "./data/all.json";
+const FILE_SPEND = "./data/gdp.csv";
+const FILE_ENROLL = "./data/enrollment.csv";
+
+const SPEND_COL = "Public spending on education as a share of GDP (historical and recent)";
+let TARGET_YEAR = 2022;
+
+// CREATE SVG AND PROJECTION
+const mapDiv = d3.select("#map");
+const width = 1000, height = 600;
+
+const mapSvg = mapDiv.append("svg")
+  .attr("viewBox", `0 0 ${width} ${height}`);
+
+const projection = d3.geoNaturalEarth1()
+  .scale(width / 1.8 / Math.PI)
+  .translate([width / 2, height / 2]);
+
+const geoPath = d3.geoPath().projection(projection);
+
+// TOOLTIP
+const tooltip = d3.select("body").append("div")
+  .attr("class", "tooltip")
+  .style("display", "none");
+
+// LOAD ALL DATA
+Promise.all([
+  d3.json(FILE_MAP),
+  d3.json(FILE_COUNTRIES),
+  d3.csv(FILE_SPEND, d3.autoType),
+  d3.csv(FILE_ENROLL, d3.autoType)
+]).then(init);
+
+// MAIN INIT FUNCTION
+function init([rawMap, countryJson, spendCsv, enrollCsv]) {
+
+  // COUNTRY CODES TO ISO3
+  const codeMap = new Map();
+  (Array.isArray(countryJson) ? countryJson : countryJson.countries).forEach(d => {
+    const num = String(d["country-code"]).padStart(3, "0");
+    if (num && d["alpha-3"]) codeMap.set(num, d["alpha-3"]);
+  });
+
+  // TOPOJSON TO GEOJSON
+  const geo = rawMap.type === "Topology"
+    ? topojson.feature(rawMap, rawMap.objects[Object.keys(rawMap.objects)[0]])
+    : rawMap;
+
+  geo.features.forEach(f => {
+    const raw = f.id ?? f.properties?.["country-code"];
+    const num = String(raw || "").padStart(3, "0");
+    f.properties.iso3 = codeMap.get(num) || f.properties.ISO_A3 || null;
+  });
+
+  // STORE COUNTRY DATA
+  const data = new Map();
+
+  const ensure = iso => data.has(iso) ? data.get(iso) :
+    data.set(iso, { spend:{}, enroll_primary:{}, enroll_secondary:{}, enroll_tertiary:{},
+                    completion_primary:{}, completion_lower_secondary:{} }).get(iso);
+
+  spendCsv.forEach(r => {
+    if (r.Code && r.Year && r[SPEND_COL] != null)
+      ensure(r.Code).spend[r.Year] = +r[SPEND_COL];
+  });
+
+  const colMap = {
+    "Gross enrolment ratio in primary education": "enroll_primary",
+    "Gross enrolment ratio in secondary education": "enroll_secondary",
+    "Gross enrolment ratio in tertiary education": "enroll_tertiary",
+    "Completion rate, primary education, both sexes (%), CR.1": "completion_primary",
+    "Completion rate, lower secondary education, both sexes (%), CR.2": "completion_lower_secondary"
+  };
+
+  enrollCsv.forEach(r => {
+    if (!r.Code || !r.Year) return;
+    const rec = ensure(r.Code);
+    Object.entries(colMap).forEach(([col, key]) => {
+      if (r[col] != null) rec[key][r.Year] = +r[col];
+    });
+  });
+
+  // FALLBACK FUNCTION FOR LATEST AVAILABLE YEAR
+  function latest(obj) {
+    const yrs = Object.keys(obj).map(Number).filter(y => y <= TARGET_YEAR);
+    if (!yrs.length) return { value: null, year: null, isFallback: false };
+
+    const bestYear = Math.max(...yrs);
+    return {
+      value: obj[bestYear],
+      year: bestYear,
+      isFallback: bestYear !== TARGET_YEAR
+    };
+  }
+
+  function colorDomain() {
+    const vals = [];
+    data.forEach(d => { 
+      const res = latest(d.spend);
+      if (res.value != null) vals.push(res.value); 
+    });
+    return vals.length ? d3.extent(vals) : [0, 10];
+  }
+
+  let colorScale = d3.scaleSequential(d3.interpolateViridis).domain(colorDomain());
+
+  // DRAW MAP
+  function drawMap() {
+    colorScale.domain(colorDomain());
+
+    mapSvg.selectAll("path.country")
+      .data(geo.features)
+      .join("path")
+      .attr("class", "country")
+      .attr("d", geoPath)
+      .attr("fill", d => {
+        const iso = d.properties.iso3;
+        const res = iso ? latest(data.get(iso)?.spend || {}) : null;
+        return !res || res.value == null ? "#e8e8e8" : colorScale(res.value);
+      })
+      .on("mouseenter", (e, d) => showTooltip(e, d))
+      .on("mousemove", moveTooltip)
+      .on("mouseleave", () => tooltip.style("display", "none"));
+
+    drawLegend();
+  }
+
+  // TOOLTIP CONTENT
+  function showTooltip(event, feature) {
+    tooltip.style("display", "block").html("");
+
+    const iso = feature.properties.iso3;
+    const name = feature.properties.name || feature.properties.ADMIN || "Unknown";
+    const rec = data.get(iso);
+
+    tooltip.append("div").style("font-weight", "700").text(name);
+
+    const sp = rec ? latest(rec.spend) : {value:null};
+
+    let display = "No data";
+    if (sp.value != null) {
+      display = sp.value.toFixed(2) + "% GDP";
+      if (sp.isFallback) display += " *";
+    }
+
+    tooltip.append("div").text(display);
+
+    if (sp.isFallback) {
+      tooltip.append("div")
+        .style("font-size", "10px")
+        .style("color", "#555")
+        .text(`* Data shown is from ${sp.year}, the closest earlier year with available data.`);
+    }
+
+    if (rec) {
+      const chartContainer = tooltip.append("div").style("margin-top", "8px");
+      drawMiniChart(chartContainer, rec);
+    }
+
+    moveTooltip(event);
+  }
+
+  function moveTooltip(e) {
+    tooltip.style("left", e.pageX + 15 + "px")
+           .style("top",  e.pageY + 15 + "px");
+  }
+
+  // MINI CHART (unchanged)
+  function drawMiniChart(container, rec) {
+    const metrics = [
+      { key: "spend", label: "Spending (%GDP)", color: "#440154" },
+      { key: "enroll_primary", label: "Primary Enroll", color: "#2a788e" },
+      { key: "enroll_secondary", label: "Secondary Enroll", color: "#55c667" },
+      { key: "enroll_tertiary", label: "Tertiary Enroll", color: "#fde725" },
+      { key: "completion_primary", label: "Primary Completion", color: "#7b3294" },
+      { key: "completion_lower_secondary", label: "Lower Sec Completion", color: "#f46d43" }
+    ];
+
+    function toSeries(obj) {
+      return Object.entries(obj)
+        .map(([y, v]) => ({ year:+y, value:+v }))
+        .filter(d => !isNaN(d.value))
+        .sort((a,b)=>a.year-b.year);
+    }
+
+    const series = metrics
+      .map(m => ({ ...m, data: toSeries(rec[m.key] || {}) }))
+      .filter(s => s.data.length > 0);
+
+    if (!series.length) return;
+
+    const width = 800, height = 400;
+    const margin = { top: 70, right: 20, bottom: 28, left: 40 };
+    const innerW = width - margin.left - margin.right;
+    const innerH = height - margin.top - margin.bottom;
+
+    const svg = container.append("svg")
+      .attr("width", width)
+      .attr("height", height);
+
+    const allYears = [...new Set(series.flatMap(s => s.data.map(d=>d.year)))].sort((a,b)=>a-b);
+
+    const x = d3.scaleLinear()
+      .domain(d3.extent(allYears))
+      .range([margin.left, margin.left + innerW]);
+
+    const allVals = series.flatMap(s => s.data.map(d=>d.value));
+    const y = d3.scaleLinear()
+      .domain(d3.extent(allVals)).nice()
+      .range([margin.top + innerH, margin.top]);
+
+    const line = d3.line()
+      .x(d => x(d.year))
+      .y(d => y(d.value));
+
+    svg.append("g")
+      .attr("transform", `translate(0, ${margin.top + innerH})`)
+      .call(d3.axisBottom(x).ticks(4).tickFormat(d3.format("d")).tickSizeOuter(0));
+
+    svg.append("g")
+      .attr("transform", `translate(${margin.left},0)`)
+      .call(d3.axisLeft(y).ticks(4).tickSizeOuter(0));
+
+    series.forEach(s => {
+      svg.append("path")
+        .datum(s.data)
+        .attr("fill", "none")
+        .attr("stroke", s.color)
+        .attr("stroke-width", 1.8)
+        .attr("d", line);
+
+      const last = s.data[s.data.length - 1];
+      svg.append("circle")
+        .attr("cx", x(last.year))
+        .attr("cy", y(last.value))
+        .attr("r", 3)
+        .attr("fill", s.color);
+    });
+
+    const legend = svg.append("g")
+      .attr("transform", `translate(${margin.left}, ${margin.top - 12})`);
+
+    let lx = 0;
+    series.forEach(s => {
+      legend.append("rect")
+        .attr("x", lx)
+        .attr("y", -10)
+        .attr("width", 10)
+        .attr("height", 6)
+        .attr("fill", s.color);
+
+      legend.append("text")
+        .attr("x", lx + 14)
+        .attr("y", -5)
+        .style("font-size", "10px")
+        .text(s.label);
+
+      lx += 120;
+    });
+  }
+
+  // COLOR LEGEND
+  function drawLegend() {
+    const legendDiv = d3.select("#legend").html("");
+
+    const w = 300, h = 14;
+    const canvas = legendDiv.append("canvas")
+      .attr("width", w)
+      .attr("height", h)
+      .style("margin", "6px auto")
+      .node();
+
+    const ctx = canvas.getContext("2d");
+    const [min, max] = colorScale.domain();
+
+    for (let i = 0; i < w; i++) {
+      const t = i / (w - 1);
+      const value = min + t * (max - min);
+      ctx.fillStyle = colorScale(value);
+      ctx.fillRect(i, 0, 1, h);
+    }
+
+    const labels = legendDiv.append("div")
+      .style("display", "flex")
+      .style("justify-content", "space-between")
+      .style("width", w + "px")
+      .style("margin", "0 auto");
+
+    labels.append("span").text(min.toFixed(2) + "%");
+    labels.append("span").text("Education Spending (% GDP)");
+    labels.append("span").text(max.toFixed(2) + "%");
+  }
+
+  // SCATTERPLOT
+  const metricSelect = d3.select("#metricSelect");
+
+  function drawScatter(metric) {
+    const container = d3.select("#scatter").html("");
+
+    const svg = container.append("svg")
+      .attr("viewBox", `0 0 ${width} 450`);
+
+    const pts = [];
+    geo.features.forEach(f => {
+      const iso = f.properties.iso3;
+      const rec = data.get(iso);
+      if (!rec) return;
+
+      const s = latest(rec.spend);
+      const m = latest(rec[metric]);
+
+      if (s.value != null && m.value != null)
+        pts.push({
+          name: f.properties.name,
+          x: s.value,
+          y: m.value,
+          spendYear: s.year,
+          metricYear: m.year,
+          spendFallback: s.isFallback,
+          metricFallback: m.isFallback
+        });
+    });
+
+    if (!pts.length) {
+      container.append("div").text("No data for this year/metric");
+      return;
+    }
+
+    const x = d3.scaleLinear().domain(d3.extent(pts, d=>d.x)).nice().range([60, width-40]);
+    const y = d3.scaleLinear().domain(d3.extent(pts, d=>d.y)).nice().range([400, 40]);
+
+    svg.append("g").attr("transform", `translate(0,400)`).call(d3.axisBottom(x));
+    svg.append("g").attr("transform", `translate(60,0)`).call(d3.axisLeft(y));
+
+    const metricLabel = metricSelect.node().selectedOptions?.[0]?.textContent || metric;
+
+    svg.append("text")
+      .attr("class", "axis-label")
+      .attr("x", width / 2)
+      .attr("y", 440)
+      .attr("text-anchor", "middle")
+      .text("Education spending (% GDP)");
+
+    const yMid = (400 + 40) / 2;
+    svg.append("text")
+      .attr("class", "axis-label")
+      .attr("transform", `translate(30, ${yMid}) rotate(-90)`)
+      .attr("text-anchor", "middle")
+      .text(metricLabel);
+
+    // TREND LINE
+    (function drawTrend() {
+      if (pts.length < 2) return;
+      const n = pts.length;
+      const sumX = d3.sum(pts, d => d.x);
+      const sumY = d3.sum(pts, d => d.y);
+      const sumXY = d3.sum(pts, d => d.x * d.y);
+      const sumX2 = d3.sum(pts, d => d.x * d.x);
+      const denom = (n * sumX2 - sumX * sumX);
+      if (denom === 0) return;
+      const slope = (n * sumXY - sumX * sumY) / denom;
+      const intercept = (sumY - slope * sumX) / n;
+
+      const xDomain = d3.extent(pts, d => d.x);
+      const y0 = slope * xDomain[0] + intercept;
+      const y1 = slope * xDomain[1] + intercept;
+
+      svg.append("line")
+        .attr("class", "trendline")
+        .attr("x1", x(xDomain[0]))
+        .attr("y1", y(y0))
+        .attr("x2", x(xDomain[1]))
+        .attr("y2", y(y1))
+        .attr("stroke", "#ff3333")
+        .attr("stroke-width", 2)
+        .attr("stroke-opacity", 0.9)
+        .attr("stroke-dasharray", "6 4");
+    })();
+
+    svg.selectAll("circle")
+      .data(pts)
+      .join("circle")
+      .attr("cx", d => x(d.x))
+      .attr("cy", d => y(d.y))
+      .attr("r", 4)
+      .attr("fill", d => colorScale(d.x))
+      .attr("class", "point")
+      .on("mouseenter", (e,d) => {
+
+        let txt = `${d.name}<br>`;
+
+        txt += d.x.toFixed(2) + "% GDP";
+        if (d.spendFallback) txt += ` * (${d.spendYear})`;
+        txt += "<br>";
+
+        txt += d.y.toFixed(2) + "%";
+        if (d.metricFallback) txt += ` * (${d.metricYear})`;
+
+        if (d.spendFallback || d.metricFallback)
+          txt += `<br><span style="font-size:10px;">* Value shown uses the closest earlier year with available data</span>`;
+
+        tooltip.style("display","block").html(txt);
+        moveTooltip(e);
+      })
+      .on("mouseleave", () => tooltip.style("display","none"));
+  }
+
+  drawMap();
+  drawScatter(metricSelect.node().value);
+
+  metricSelect.on("change", () => drawScatter(metricSelect.node().value));
+
+  document.getElementById("yearSlider").addEventListener("input", function() {
+    TARGET_YEAR = +this.value;
+    document.getElementById("yearValue").textContent = TARGET_YEAR;
+    drawMap();
+    drawScatter(metricSelect.node().value);
+  });
+}
+</script>
+</body>
+</html>
